@@ -1,0 +1,21 @@
+{
+  "site_id": "SITE-HYD-04",
+  "date": "2026-12-13",
+  "hrms_checked_in_workers": [
+    {"emp_id": "EMP101", "name": "Ramesh K", "role": "Rigger"},
+    {"emp_id": "EMP102", "name": "Suresh M", "role": "Welder"},
+    {"emp_id": "EMP103", "name": "Anil V", "role": "Crane Operator"}
+  ],
+  "tbm_safety_log": {
+    "meeting_type": "TBM",
+    "conducted_by": "Eng. Karthik",
+    "signed_emp_ids": ["EMP101", "EMP102"],
+    "s3_sheet_url": "s3://chc-safety-logs/2026/12/13/SITE-HYD-04-TBM.pdf"
+  },
+  "fsm_budget_request": {
+    "request_id": "FSM-8821",
+    "supplier": "Deccan Steel & Scaffolding",
+    "requested_amount_inr": 145000,
+    "approved_cap_inr": 120000
+  }
+}
