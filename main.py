@@ -1,10 +1,16 @@
+import csv
+import io
 import json
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, UploadFile, File, Form
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from agent import run_compliance_workflow
+from database import init_db, save_audit, update_decision, get_recent_audits
 
-app = FastAPI(title="CHC Agentic ERP & Safety Compliance Workflow")
+app = FastAPI(title="SiteGuard AI — Enterprise Compliance Engine")
+app.mount("/static", StaticFiles(directory="."), name="static")
+init_db()
 
 with open("sample_data.json", "r") as f:
     DEFAULT_DATA = json.load(f)
@@ -12,51 +18,99 @@ with open("sample_data.json", "r") as f:
 class SiteAuditPayload(BaseModel):
     site_data: dict
 
-@app.get("/", response_class=HTMLResponse)
+class DecisionPayload(BaseModel):
+    audit_id: int
+    decision: str
+
+@app.get("/")
 def dashboard():
-    return """
-    <!DOCTYPE html>
-    <html>
-    <head>
-      <title>CHC Agentic Safety & ERP Auditor</title>
-      <meta name="viewport" content="width=device-width, initial-scale=1" />
-      <style>
-        body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; max-width: 820px; margin: 30px auto; padding: 0 16px; }
-        h1 { color: #38bdf8; font-size: 1.5rem; }
-        textarea { width: 100%; height: 240px; background: #1e293b; color: #e2e8f0; border: 1px solid #475569; border-radius: 8px; padding: 12px; font-family: monospace; font-size: 0.85rem; }
-        button { background: #22c55e; color: #052e16; font-weight: 700; border: none; padding: 12px 20px; border-radius: 8px; cursor: pointer; margin-top: 12px; font-size: 0.95rem; }
-        pre { background: #1e293b; border: 1px solid #334155; padding: 16px; border-radius: 8px; white-space: pre-wrap; margin-top: 16px; color: #a7f3d0; }
-      </style>
-    </head>
-    <body>
-      <h1>🤖 Autonomous Construction Safety & ERP Compliance Agent</h1>
-      <p>Edit the live site payload (HRMS attendance, TBM safety log, FSM budget) and trigger the LangGraph agent:</p>
-      <textarea id="payload"></textarea>
-      <button onclick="runAgent()">▶ Run Agentic Audit</button>
-      <pre id="output">Click "Run Agentic Audit" to execute the multi-agent workflow...</pre>
-      <script>
-        fetch('/sample').then(r => r.json()).then(d => document.getElementById('payload').value = JSON.stringify(d, null, 2));
-        async function runAgent() {
-          const out = document.getElementById('output');
-          out.textContent = "Running LangGraph compliance nodes...";
-          const site_data = JSON.parse(document.getElementById('payload').value);
-          const res = await fetch('/audit', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ site_data })
-          });
-          const result = await res.json();
-          out.textContent = JSON.stringify(result, null, 2);
-        }
-      </script>
-    </body>
-    </html>
-    """
+    return FileResponse("index.html")
 
 @app.get("/sample")
 def get_sample():
     return DEFAULT_DATA
 
+@app.get("/history")
+def audit_history():
+    return get_recent_audits()
+
+@app.get("/sample-csv")
+def download_sample_csv():
+    content = (
+        "emp_id,name,role,checked_in,tbm_signed\n"
+        "EMP201,Vikram Rao,Site Engineer,YES,YES\n"
+        "EMP202,Manoj Kumar,Scaffolder,YES,YES\n"
+        "EMP203,Deepak Sharma,Electrician,YES,NO\n"
+        "EMP204,Rajesh Naik,Crane Operator,YES,NO\n"
+    )
+    return StreamingResponse(
+        io.StringIO(content),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=site_daily_log.csv"}
+    )
+
+@app.post("/upload-csv")
+async def audit_csv(
+    site_id: str = Form(...),
+    supplier: str = Form(...),
+    requested_amount: float = Form(...),
+    approved_cap: float = Form(...),
+    alert_email: str = Form(""),
+    file: UploadFile = File(...)
+):
+    raw = (await file.read()).decode("utf-8")
+    reader = csv.DictReader(io.StringIO(raw))
+
+    checked_in_workers = []
+    signed_ids = []
+
+    for row in reader:
+        if row.get("checked_in", "").strip().upper() == "YES":
+            emp_id = row.get("emp_id", "").strip()
+            checked_in_workers.append({
+                "emp_id": emp_id,
+                "name": row.get("name", "").strip(),
+                "role": row.get("role", "").strip()
+            })
+            if row.get("tbm_signed", "").strip().upper() == "YES":
+                signed_ids.append(emp_id)
+
+    site_payload = {
+        "site_id": site_id,
+        "alert_email": alert_email.strip(),
+        "hrms_checked_in_workers": checked_in_workers,
+        "tbm_safety_log": {"meeting_type": "TBM", "signed_emp_ids": signed_ids},
+        "fsm_budget_request": {
+            "request_id": f"FSM-{site_id}",
+            "supplier": supplier,
+            "requested_amount_inr": requested_amount,
+            "approved_cap_inr": approved_cap
+        }
+    }
+
+    result = run_compliance_workflow(site_payload)
+    audit_id = save_audit(
+        site_id,
+        result["status"],
+        result["findings"],
+        "AUTO_APPROVED" if result["status"] == "COMPLIANT" else "PENDING_HITL"
+    )
+    result["audit_id"] = audit_id
+    return result
+
 @app.post("/audit")
 def trigger_audit(payload: SiteAuditPayload):
-    return run_compliance_workflow(payload.site_data)
+    result = run_compliance_workflow(payload.site_data)
+    audit_id = save_audit(
+        payload.site_data.get("site_id", "UNKNOWN"),
+        result["status"],
+        result["findings"],
+        "AUTO_APPROVED" if result["status"] == "COMPLIANT" else "PENDING_HITL"
+    )
+    result["audit_id"] = audit_id
+    return result
+
+@app.post("/decision")
+def record_decision(payload: DecisionPayload):
+    update_decision(payload.audit_id, payload.decision)
+    return {"ok": True}

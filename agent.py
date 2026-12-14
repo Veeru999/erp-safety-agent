@@ -1,11 +1,11 @@
 import os
-import json
+import smtplib
 import httpx
+from email.message import EmailMessage
 from typing import TypedDict, List
 from pydantic import BaseModel
 from langgraph.graph import StateGraph, END
 
-# 1. Structured Guardrail Schema (Prevents Hallucinations)
 class ComplianceFinding(BaseModel):
     category: str
     severity: str
@@ -16,89 +16,175 @@ class AgentState(TypedDict):
     site_data: dict
     findings: List[dict]
     notification_payload: str
+    delivery_status: str
     status: str
 
-# 2. Node 1: Cross-check HRMS Check-Ins vs. TBM Safety Sign-offs
+def load_env_file():
+    if os.path.exists(".env"):
+        with open(".env") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    os.environ[k.strip()] = v.strip().strip('"').strip("'")
+
 def audit_safety_node(state: AgentState) -> AgentState:
     data = state["site_data"]
     checked_in = data.get("hrms_checked_in_workers", [])
     signed_ids = set(data.get("tbm_safety_log", {}).get("signed_emp_ids", []))
     findings = list(state.get("findings", []))
 
-    missing_workers = [w for w in checked_in if w["emp_id"] not in signed_ids]
-    if missing_workers:
-        names = ", ".join(f"{w['name']} ({w['emp_id']})" for w in missing_workers)
-        finding = ComplianceFinding(
+    missing = [w for w in checked_in if w["emp_id"] not in signed_ids]
+    if missing:
+        names = ", ".join(f"{w['name']} ({w['emp_id']})" for w in missing[:8])
+        extra = f" (+{len(missing) - 8} additional workers)" if len(missing) > 8 else ""
+        findings.append(ComplianceFinding(
             category="Safety Compliance (TBM)",
             severity="HIGH",
-            issue=f"{len(missing_workers)} worker(s) checked in on-site without TBM sign-off: {names}.",
-            recommended_action="Hold work permit (LOA) until supervisor completes TBM briefing & uploads signed sheet to S3."
-        )
-        findings.append(finding.model_dump())
+            issue=f"{len(missing)} checked-in worker(s) missing mandatory TBM safety sign-off: {names}{extra}.",
+            recommended_action="Suspend Letter of Authorization (LOA) work permit until supervisor completes TBM briefing and uploads signed sheet."
+        ).model_dump())
 
     return {**state, "findings": findings}
 
-# 3. Node 2: Validate Supplier Request against FSM Budget Cap
 def audit_budget_node(state: AgentState) -> AgentState:
     fsm = state["site_data"].get("fsm_budget_request", {})
     findings = list(state.get("findings", []))
-
     req_amt = fsm.get("requested_amount_inr", 0)
     cap_amt = fsm.get("approved_cap_inr", 0)
 
     if req_amt > cap_amt:
         overrun = req_amt - cap_amt
-        finding = ComplianceFinding(
+        findings.append(ComplianceFinding(
             category="ERP FSM Budget",
             severity="MEDIUM",
-            issue=f"Request {fsm.get('request_id')} ({fsm.get('supplier')}) exceeds FSM cap by ₹{overrun:,}.",
-            recommended_action="Route to Project Manager for Human-in-the-Loop (HITL) approval before payout."
-        )
-        findings.append(finding.model_dump())
+            issue=f"Invoice {fsm.get('request_id')} ({fsm.get('supplier')}) exceeds approved FSM cap by Rs. {overrun:,.0f} (Requested: Rs. {req_amt:,.0f} vs Cap: Rs. {cap_amt:,.0f}).",
+            recommended_action="Hold ERP vendor payout and route to Project Director for Human-in-the-Loop (HITL) budget override."
+        ).model_dump())
 
     return {**state, "findings": findings}
 
-# 4. Node 3: Generate Dynamic WhatsApp / Email Alert (Uses Groq/OpenAI if key set, else deterministic template)
+def build_html_email(site_id: str, supplier: str, findings: List[dict]) -> str:
+    cards_html = ""
+    for f in findings:
+        badge_bg = "#fee2e2" if f["severity"] == "HIGH" else "#fef3c7"
+        badge_color = "#b91c1c" if f["severity"] == "HIGH" else "#b45309"
+        border_color = "#ef4444" if f["severity"] == "HIGH" else "#f59e0b"
+        cards_html += f"""
+        <div style="border-left:4px solid {border_color};background:#f8fafc;padding:14px 16px;margin-bottom:14px;border-radius:6px;">
+          <div style="margin-bottom:6px;">
+            <span style="background:{badge_bg};color:{badge_color};font-size:11px;font-weight:700;padding:3px 8px;border-radius:4px;text-transform:uppercase;">{f['severity']} PRIORITY</span>
+            <span style="font-size:13px;font-weight:700;color:#0f172a;margin-left:8px;">{f['category']}</span>
+          </div>
+          <p style="margin:6px 0;font-size:14px;color:#1e293b;line-height:1.5;">{f['issue']}</p>
+          <p style="margin:6px 0 0 0;font-size:13px;color:#475569;"><strong>Required Action:</strong> {f['recommended_action']}</p>
+        </div>
+        """
+
+    return f"""
+    <!DOCTYPE html>
+    <html>
+    <body style="margin:0;padding:24px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
+      <div style="max-width:620px;margin:0 auto;background:#ffffff;border-radius:10px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 4px 12px rgba(0,0,0,0.05);">
+        <div style="background:#0f172a;padding:20px 24px;color:#ffffff;">
+          <div style="font-size:12px;text-transform:uppercase;letter-spacing:1px;color:#38bdf8;font-weight:700;">SiteGuard AI • Autonomous Compliance Engine</div>
+          <h2 style="margin:6px 0 0 0;font-size:20px;font-weight:700;">Compliance Breach Report — {site_id}</h2>
+        </div>
+        <div style="padding:24px;">
+          <table style="width:100%;border-collapse:collapse;margin-bottom:20px;font-size:13px;">
+            <tr>
+              <td style="padding:8px 12px;background:#f8fafc;border:1px solid #e2e8f0;color:#64748b;width:35%;"><strong>Project Site ID</strong></td>
+              <td style="padding:8px 12px;border:1px solid #e2e8f0;color:#0f172a;font-weight:600;">{site_id}</td>
+            </tr>
+            <tr>
+              <td style="padding:8px 12px;background:#f8fafc;border:1px solid #e2e8f0;color:#64748b;"><strong>Contractor / Supplier</strong></td>
+              <td style="padding:8px 12px;border:1px solid #e2e8f0;color:#0f172a;">{supplier}</td>
+            </tr>
+            <tr>
+              <td style="padding:8px 12px;background:#f8fafc;border:1px solid #e2e8f0;color:#64748b;"><strong>Total Violations Flagged</strong></td>
+              <td style="padding:8px 12px;border:1px solid #e2e8f0;color:#dc2626;font-weight:700;">{len(findings)} Action(s) Required</td>
+            </tr>
+          </table>
+
+          <h3 style="font-size:14px;text-transform:uppercase;letter-spacing:0.5px;color:#475569;margin:0 0 12px 0;">Audit Findings &amp; Enforcement</h3>
+          {cards_html}
+
+          <div style="margin-top:20px;padding:14px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:6px;font-size:13px;color:#1e40af;">
+            <strong>Next Step:</strong> Log in to the <strong>SiteGuard AI Executive Dashboard</strong> to enforce an LOA permit hold or record a Manager Override.
+          </div>
+        </div>
+        <div style="background:#f8fafc;padding:14px 24px;border-top:1px solid #e2e8f0;font-size:12px;color:#94a3b8;text-align:center;">
+          Automated Governance Alert generated by SiteGuard AI (LangGraph + ERP Integration)
+        </div>
+      </div>
+    </body>
+    </html>
+    """
+
+def send_real_email(to_email: str, subject: str, plain_body: str, html_body: str) -> str:
+    load_env_file()
+    smtp_user = os.getenv("SMTP_USER")
+    smtp_pass = os.getenv("SMTP_PASS")
+    if not smtp_user or not smtp_pass or not to_email:
+        return "Simulated (Check .env for SMTP_USER & SMTP_PASS)"
+
+    smtp_host = "smtp." + "gmail.com"
+    try:
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = f"SiteGuard AI Governance <{smtp_user}>"
+        msg["To"] = to_email
+        msg.set_content(plain_body)
+        msg.add_alternative(html_body, subtype="html")
+
+        with smtplib.SMTP(smtp_host, 587, timeout=12) as smtp:
+            smtp.ehlo()
+            smtp.starttls()
+            smtp.ehlo()
+            smtp.login(smtp_user, smtp_pass)
+            smtp.send_message(msg)
+        return f"LIVE HTML EMAIL SENT to {to_email}"
+    except Exception as e:
+        return f"Email error: {str(e)}"
+
+def send_real_webhook(payload_text: str) -> str:
+    webhook_url = os.getenv("WHATSAPP_WEBHOOK_URL")
+    if not webhook_url:
+        return "Standby (Configure WHATSAPP_WEBHOOK_URL for live API)"
+    try:
+        r = httpx.post(webhook_url, json={"text": payload_text, "message": payload_text}, timeout=8.0)
+        return f"LIVE WEBHOOK DISPATCHED (HTTP {r.status_code})"
+    except Exception as e:
+        return f"Webhook failed: {str(e)}"
+
 def dispatch_notifications_node(state: AgentState) -> AgentState:
     findings = state.get("findings", [])
     site_id = state["site_data"].get("site_id", "UNKNOWN")
+    supplier = state["site_data"].get("fsm_budget_request", {}).get("supplier", "N/A")
+    alert_email = state["site_data"].get("alert_email", "")
 
     if not findings:
         return {
             **state,
             "notification_payload": f"[{site_id}] All TBM safety logs and FSM budgets verified. Auto-approved.",
+            "delivery_status": "No escalation needed (100% Compliant)",
             "status": "COMPLIANT"
         }
 
-    api_key = os.getenv("GROQ_API_KEY")
-    summary_text = "\n".join(f"- [{f['severity']}] {f['category']}: {f['issue']} -> {f['recommended_action']}" for f in findings)
+    plain_summary = "\n\n".join(f"[{f['severity']}] {f['category']}\n- Issue: {f['issue']}\n- Action: {f['recommended_action']}" for f in findings)
+    plain_msg = f"SITEGUARD AI COMPLIANCE REPORT — {site_id}\n\n{plain_summary}"
+    html_msg = build_html_email(site_id, supplier, findings)
 
-    # Optional LLM formatting via free Groq API
-    if api_key:
-        try:
-            resp = httpx.post(
-                "https://groq.com",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": "llama-3.1-8b-instant",
-                    "messages": [
-                        {"role": "system", "content": "Format these verified ERP compliance findings into a concise WhatsApp alert for a site engineer."},
-                        {"role": "user", "content": f"Site: {site_id}\n{summary_text}"}
-                    ]
-                },
-                timeout=10.0
-            )
-            if resp.status_code == 200:
-                msg = resp.json()["choices"][0]["message"]["content"]
-                return {**state, "notification_payload": msg, "status": "ACTION_REQUIRED"}
-        except Exception:
-            pass
+    email_res = send_real_email(alert_email, f"[Action Required] Compliance Breach Report — {site_id}", plain_msg, html_msg)
+    wa_res = send_real_webhook(plain_msg)
 
-    # Deterministic fallback template
-    msg = f"⚠️ *CHC Compliance Alert ({site_id})*\n\n{summary_text}\n\nReply *APPROVE* or upload updated sheet."
-    return {**state, "notification_payload": msg, "status": "ACTION_REQUIRED"}
+    return {
+        **state,
+        "notification_payload": plain_msg,
+        "delivery_status": f"Email: {email_res} | WhatsApp/Webhook: {wa_res}",
+        "status": "ACTION_REQUIRED"
+    }
 
-# 5. Build & Compile LangGraph State Machine
 workflow = StateGraph(AgentState)
 workflow.add_node("audit_safety", audit_safety_node)
 workflow.add_node("audit_budget", audit_budget_node)
@@ -112,10 +198,10 @@ workflow.add_edge("dispatch_notifications", END)
 compliance_agent = workflow.compile()
 
 def run_compliance_workflow(site_data: dict) -> dict:
-    initial_state: AgentState = {
+    return compliance_agent.invoke({
         "site_data": site_data,
         "findings": [],
         "notification_payload": "",
+        "delivery_status": "",
         "status": "PENDING"
-    }
-    return compliance_agent.invoke(initial_state)
+    })
