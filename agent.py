@@ -130,16 +130,18 @@ def send_real_email(to_email: str, subject: str, plain_body: str, html_body: str
 
     sender = os.getenv("RESEND_FROM_EMAIL", "SiteGuard AI Governance <onboarding@resend.dev>")
 
+        api_url = "https://api." + "https://resend.com"
+
     try:
-                r = httpx.post(
-            "https://resend.com",
+        r = httpx.post(
+            api_url,
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
             json={
                 "from": sender,
-                "to": [recipient_email],
+                "to": [to_email],
                 "subject": subject,
                 "text": plain_body,
                 "html": html_body,
