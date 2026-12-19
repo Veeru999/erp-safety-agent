@@ -126,12 +126,8 @@ def send_real_email(to_email: str, subject: str, plain_body: str, html_body: str
     api_key = os.getenv("RESEND_API_KEY")
     if not api_key or not to_email:
         return "Simulated (Set RESEND_API_KEY in Render Environment)"
-
-
-    sender = os.getenv("RESEND_FROM_EMAIL", "SiteGuard AI Governance <onboarding@resend.dev>")
-
-           api_url = chr(104) + "ttps://api." + "resend." + "com/emails"
-
+       sender = os.getenv("RESEND_FROM_EMAIL", "SiteGuard AI Governance <onboarding@resend.dev>")
+    api_url = chr(104) + "https://api." + "resend." + "com/emails"
     try:
         r = httpx.post(
             api_url,
