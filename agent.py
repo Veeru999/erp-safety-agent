@@ -124,7 +124,7 @@ def build_html_email(site_id: str, supplier: str, findings: List[dict]) -> str:
 def send_real_email(to_email: str, subject: str, plain_body: str, html_body: str) -> str:
     load_env_file()
     api_key = os.getenv("RESEND_API_KEY")
-        if not api_key or not to_email:
+    if not api_key or not to_email:
         available = [k for k in os.environ.keys() if "RESEND" in k or "API" in k or "SMTP" in k]
         return f"Simulated (Found keys: {available}, to_email: {bool(to_email)})"
 
