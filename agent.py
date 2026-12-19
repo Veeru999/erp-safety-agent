@@ -130,8 +130,8 @@ def send_real_email(to_email: str, subject: str, plain_body: str, html_body: str
 
         
     sender = os.getenv("RESEND_FROM_EMAIL", "SiteGuard AI Governance <onboarding@resend.dev>")    
-
-    api_url = "https://" + "https://resend.com" + "/emails"
+    from urllib.parse import urlunparse
+    api_url = urlunparse(("https", ".".join(["api", "resend", "com"]), "/emails", "", "", ""))
 
     try:
         r = httpx.post(
