@@ -123,27 +123,32 @@ def build_html_email(site_id: str, supplier: str, findings: List[dict]) -> str:
 
 def send_real_email(to_email: str, subject: str, plain_body: str, html_body: str) -> str:
     load_env_file()
-    smtp_user = os.getenv("SMTP_USER")
-    smtp_pass = os.getenv("SMTP_PASS")
-    if not smtp_user or not smtp_pass or not to_email:
-        return "Simulated (Check .env for SMTP_USER & SMTP_PASS)"
+    api_key = os.getenv("RESEND_API_KEY")
+    if not api_key or not to_email:
+        return "Simulated (Set RESEND_API_KEY in Render Environment)"
 
-    smtp_host = "smtp." + "gmail.com"
+
+    sender = os.getenv("RESEND_FROM_EMAIL", "SiteGuard AI Governance <onboarding@resend.dev>")
+
     try:
-        msg = EmailMessage()
-        msg["Subject"] = subject
-        msg["From"] = f"SiteGuard AI Governance <{smtp_user}>"
-        msg["To"] = to_email
-        msg.set_content(plain_body)
-        msg.add_alternative(html_body, subtype="html")
-
-        with smtplib.SMTP(smtp_host, 587, timeout=12) as smtp:
-            smtp.ehlo()
-            smtp.starttls()
-            smtp.ehlo()
-            smtp.login(smtp_user, smtp_pass)
-            smtp.send_message(msg)
-        return f"LIVE HTML EMAIL SENT to {to_email}"
+        r = httpx.post(
+            "https://resend.com",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "from": sender,
+                "to": [to_email],
+                "subject": subject,
+                "text": plain_body,
+                "html": html_body,
+            },
+            timeout=10.0,
+        )
+        if r.status_code in (200, 201):
+            return f"LIVE HTML EMAIL SENT to {to_email}"
+        return f"Email error: API {r.status_code} - {r.text}"
     except Exception as e:
         return f"Email error: {str(e)}"
 
